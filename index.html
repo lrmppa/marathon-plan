@@ -382,6 +382,7 @@ const CLIENT_ID = '257214';
 const REDIRECT_URI = 'https://lrmppa.github.io/marathon-plan/';
 const RACE_DATE = new Date('2026-11-08T09:00:00');
 const PLAN_START = new Date('2026-06-09');
+const TOKEN_EXPIRY_BUFFER = 300;
 
 // ─── PLAN DATA ───────────────────────────────────────────────────────────────
 const WEEKS = [
@@ -585,83 +586,46 @@ let athleteData = null;
 let stravaRuns = [];
 
 // ─── AUTH ─────────────────────────────────────────────────────────────────────
-function generateCodeVerifier() {
-  const array = new Uint8Array(32);
-  crypto.getRandomValues(array);
-  return btoa(String.fromCharCode(...array)).replace(/\+/g,'-').replace(/\//g,'_').replace(/=/g,'');
-}
-
-async function generateCodeChallenge(verifier) {
-  const data = new TextEncoder().encode(verifier);
-  const digest = await crypto.subtle.digest('SHA-256', data);
-  return btoa(String.fromCharCode(...new Uint8Array(digest))).replace(/\+/g,'-').replace(/\//g,'_').replace(/=/g,'');
-}
-
-async function stravaLogin() {
-  const verifier = generateCodeVerifier();
-  const challenge = await generateCodeChallenge(verifier);
-  localStorage.setItem('pkce_verifier', verifier);
+function stravaLogin() {
   const params = new URLSearchParams({
     client_id: CLIENT_ID,
     redirect_uri: REDIRECT_URI,
-    response_type: 'code',
+    response_type: 'token',
     approval_prompt: 'auto',
     scope: 'activity:read_all',
-    code_challenge: challenge,
-    code_challenge_method: 'S256',
   });
   window.location.href = `https://www.strava.com/oauth/authorize?${params}`;
 }
 
-async function handleCallback(code) {
-  const verifier = localStorage.getItem('pkce_verifier');
-  if (!verifier) { showAuth(); return; }
+function handleImplicitCallback(hash) {
+  const params = new URLSearchParams(hash.replace('#', ''));
+  const token = params.get('access_token');
+  const expires = params.get('expires_at');
+  if (!token) { showAuth(); return; }
+  accessToken = token;
+  localStorage.setItem('strava_token', token);
+  localStorage.setItem('strava_expires', expires || String(Math.floor(Date.now()/1000) + 21600));
+  window.history.replaceState({}, document.title, REDIRECT_URI);
+  fetchAthleteProfile();
+}
+
+async function fetchAthleteProfile() {
   try {
-    const res = await fetch('https://www.strava.com/oauth/token', {
-      method: 'POST',
-      headers: {'Content-Type':'application/json'},
-      body: JSON.stringify({
-        client_id: CLIENT_ID,
-        code,
-        code_verifier: verifier,
-        grant_type: 'authorization_code',
-      })
+    const res = await fetch('https://www.strava.com/api/v3/athlete', {
+      headers: { 'Authorization': `Bearer ${accessToken}` }
     });
     const data = await res.json();
-    if (data.access_token) {
-      accessToken = data.access_token;
-      athleteData = data.athlete;
-      localStorage.setItem('strava_token', accessToken);
-      localStorage.setItem('strava_expires', data.expires_at);
-      localStorage.setItem('strava_refresh', data.refresh_token);
-      localStorage.setItem('strava_athlete', JSON.stringify(athleteData));
-      localStorage.removeItem('pkce_verifier');
-      window.history.replaceState({}, document.title, REDIRECT_URI);
-      initApp();
-    } else {
-      showAuth();
+    if (data.id) {
+      athleteData = data;
+      localStorage.setItem('strava_athlete', JSON.stringify(data));
     }
-  } catch(e) { showAuth(); }
+  } catch(e) {}
+  initApp();
 }
 
 async function refreshToken() {
-  const rt = localStorage.getItem('strava_refresh');
-  if (!rt) return false;
-  try {
-    const res = await fetch('https://www.strava.com/oauth/token', {
-      method: 'POST',
-      headers: {'Content-Type':'application/json'},
-      body: JSON.stringify({ client_id: CLIENT_ID, refresh_token: rt, grant_type: 'refresh_token' })
-    });
-    const data = await res.json();
-    if (data.access_token) {
-      accessToken = data.access_token;
-      localStorage.setItem('strava_token', accessToken);
-      localStorage.setItem('strava_expires', data.expires_at);
-      localStorage.setItem('strava_refresh', data.refresh_token);
-      return true;
-    }
-  } catch(e) {}
+  // Implicit flow tokens can't be refreshed without a server — just re-login
+  showAuth();
   return false;
 }
 
@@ -936,6 +900,34 @@ function switchTab(view, btn) {
 }
 
 // ─── START ────────────────────────────────────────────────────────────────────
+async function boot() {
+  // Implicit flow returns token in URL hash
+  if (window.location.hash && window.location.hash.includes('access_token')) {
+    handleImplicitCallback(window.location.hash);
+    return;
+  }
+
+  const token = localStorage.getItem('strava_token');
+  const expires = parseInt(localStorage.getItem('strava_expires') || '0');
+  const now = Math.floor(Date.now()/1000);
+
+  if (token) {
+    if (expires < now + TOKEN_EXPIRY_BUFFER) {
+      // Token expired — need to re-login (no refresh without server)
+      localStorage.removeItem('strava_token');
+      localStorage.removeItem('strava_expires');
+      localStorage.removeItem('strava_athlete');
+      showAuth();
+      return;
+    }
+    accessToken = token;
+    athleteData = JSON.parse(localStorage.getItem('strava_athlete') || 'null');
+    initApp();
+  } else {
+    showAuth();
+  }
+}
+
 boot();
 </script>
 </body>
